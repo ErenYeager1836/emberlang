@@ -40,4 +40,5 @@ pub mod lower;
 pub mod ops;
 pub mod opt;
 pub mod parser;
+pub mod regalloc;
 pub mod types;
