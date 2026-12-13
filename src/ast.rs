@@ -286,6 +286,112 @@ pub fn is_syntactic_value(e: &Expr) -> bool {
     )
 }
 
+/// Render an expression as a fully-parenthesised s-expression.
+///
+/// Used by the `--dump ast` CLI flag and, heavily, by the parser tests: it
+/// makes precedence and associativity assertions readable one-liners instead of
+/// nested struct literals.
+pub fn sexpr(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Float(x) => {
+            // Always show a decimal point so floats are distinguishable.
+            if x.fract() == 0.0 && x.is_finite() {
+                format!("{x:.1}")
+            } else {
+                x.to_string()
+            }
+        }
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Str(s) => format!("{s:?}"),
+        ExprKind::Unit => "unit".to_string(),
+        ExprKind::Var(n) => n.clone(),
+        ExprKind::Array(items) => format!("(array {})", join(items.iter().map(sexpr))),
+        ExprKind::Index { array, index } => format!("(index {} {})", sexpr(array), sexpr(index)),
+        ExprKind::Unary { op, operand } => format!("({} {})", op.spelling(), sexpr(operand)),
+        ExprKind::Binary { op, lhs, rhs, .. } => {
+            format!("({} {} {})", op.spelling(), sexpr(lhs), sexpr(rhs))
+        }
+        ExprKind::Logical { op, lhs, rhs } => {
+            let s = match op {
+                LogicOp::And => "&&",
+                LogicOp::Or => "||",
+            };
+            format!("({} {} {})", s, sexpr(lhs), sexpr(rhs))
+        }
+        ExprKind::Call { callee, args } => {
+            if args.is_empty() {
+                format!("(call {})", sexpr(callee))
+            } else {
+                format!("(call {} {})", sexpr(callee), join(args.iter().map(sexpr)))
+            }
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            let ps = join(params.iter().map(|p| p.name.name.clone()));
+            format!("(fn [{}] {})", ps, sexpr_block(body))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => match else_block {
+            Some(eb) => format!(
+                "(if {} {} {})",
+                sexpr(cond),
+                sexpr_block(then_block),
+                sexpr_block(eb)
+            ),
+            None => format!("(if {} {})", sexpr(cond), sexpr_block(then_block)),
+        },
+        ExprKind::Block(b) => sexpr_block(b),
+    }
+}
+
+pub fn sexpr_block(b: &Block) -> String {
+    let mut parts: Vec<String> = b.stmts.iter().map(sexpr_stmt).collect();
+    if let Some(t) = &b.tail {
+        parts.push(format!("(tail {})", sexpr(t)));
+    }
+    format!("(block {})", join(parts.into_iter()))
+}
+
+pub fn sexpr_stmt(s: &Stmt) -> String {
+    match &s.kind {
+        StmtKind::Let {
+            name,
+            init,
+            recursive,
+            ..
+        } => {
+            let kw = if *recursive { "letrec" } else { "let" };
+            format!("({} {} {})", kw, name.name, sexpr(init))
+        }
+        StmtKind::Assign { name, value } => format!("(set {} {})", name.name, sexpr(value)),
+        StmtKind::SetIndex {
+            array,
+            index,
+            value,
+        } => format!(
+            "(setindex {} {} {})",
+            sexpr(array),
+            sexpr(index),
+            sexpr(value)
+        ),
+        StmtKind::While { cond, body } => format!("(while {} {})", sexpr(cond), sexpr_block(body)),
+        StmtKind::Return(None) => "(return)".to_string(),
+        StmtKind::Return(Some(e)) => format!("(return {})", sexpr(e)),
+        StmtKind::Expr(e) => format!("(expr {})", sexpr(e)),
+    }
+}
+
+pub fn sexpr_program(p: &Program) -> String {
+    join(p.stmts.iter().map(sexpr_stmt))
+}
+
+fn join(it: impl Iterator<Item = String>) -> String {
+    it.collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
