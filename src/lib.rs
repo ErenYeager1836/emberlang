@@ -37,5 +37,7 @@ pub mod gc;
 pub mod infer;
 pub mod ir;
 pub mod lower;
+pub mod ops;
+pub mod opt;
 pub mod parser;
 pub mod types;

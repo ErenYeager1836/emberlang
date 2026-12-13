@@ -359,7 +359,12 @@ impl Lowerer {
                 if file_scope {
                     // Already declared above; just evaluate and store.
                     let g = *self.globals.get(&name.name).expect("pre-declared");
-                    let v = self.expr(init);
+                    let v = match &init.kind {
+                        ExprKind::Lambda { params, body, .. } => {
+                            self.lambda(params, body, None, Some(&name.name))
+                        }
+                        _ => self.expr(init),
+                    };
                     self.f().emit(Instr::SetGlobal { idx: g, src: v });
                 } else {
                     // A recursive `fn` nested inside a function must be in
@@ -368,7 +373,10 @@ impl Lowerer {
                     let slot = self.f().define_local(&name.name);
                     let v = match &init.kind {
                         ExprKind::Lambda { params, body, .. } if *recursive => {
-                            self.lambda(params, body, Some(name.name.clone()))
+                            self.lambda(params, body, Some(name.name.clone()), Some(&name.name))
+                        }
+                        ExprKind::Lambda { params, body, .. } => {
+                            self.lambda(params, body, None, Some(&name.name))
                         }
                         _ => self.expr(init),
                     };
@@ -583,7 +591,7 @@ impl Lowerer {
 
             ExprKind::Call { callee, args } => self.call(callee, args),
 
-            ExprKind::Lambda { params, body, .. } => self.lambda(params, body, None),
+            ExprKind::Lambda { params, body, .. } => self.lambda(params, body, None, None),
 
             ExprKind::If {
                 cond,
@@ -655,10 +663,19 @@ impl Lowerer {
         dst
     }
 
-    fn lambda(&mut self, params: &[Param], body: &Block, self_name: Option<String>) -> VReg {
+    /// `display` names the function in dumps and stack traces; `self_name` is
+    /// set only for a local recursive `fn`, which refers to itself by that
+    /// name (see `Place::SelfClosure`).
+    fn lambda(
+        &mut self,
+        params: &[Param],
+        body: &Block,
+        self_name: Option<String>,
+        display: Option<&str>,
+    ) -> VReg {
         self.lambda_counter += 1;
-        let name = match &self_name {
-            Some(n) => n.clone(),
+        let name = match display {
+            Some(n) => n.to_string(),
             None => format!("lambda{}", self.lambda_counter),
         };
         let id = self.reserve_func();
@@ -737,6 +754,10 @@ mod tests {
                 e.iter().map(|d| d.message.clone()).collect::<Vec<_>>()
             )
         })
+    }
+
+    fn is_user_fn(f: &&ir::Function) -> bool {
+        f.name != "main" && !f.name.starts_with("builtin:")
     }
 
     fn text_of(src: &str) -> String {
@@ -891,11 +912,7 @@ mod tests {
     #[test]
     fn short_circuit_and_only_evaluates_the_right_side_conditionally() {
         let p = ir_of("fn f(a, b) { a && b } print(f(true, false));");
-        let lambda = p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let lambda = p.funcs.iter().find(is_user_fn).unwrap();
         // The entry block branches; the right operand lives in a later block.
         assert!(
             matches!(lambda.blocks[0].term, Term::Branch { .. }),
@@ -918,17 +935,9 @@ mod tests {
     #[test]
     fn short_circuit_or_branches_the_other_way_round() {
         let p = ir_of("fn f(a, b) { a || b } print(f(true, false));");
-        let lambda = p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let lambda = p.funcs.iter().find(is_user_fn).unwrap();
         let and_p = ir_of("fn f(a, b) { a && b } print(f(true, false));");
-        let and_lambda = and_p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let and_lambda = and_p.funcs.iter().find(is_user_fn).unwrap();
         // `||` and `&&` differ precisely in which arm is the rhs block.
         if let (
             Term::Branch {
@@ -952,11 +961,7 @@ mod tests {
     #[test]
     fn return_seals_the_block_and_later_code_is_dropped() {
         let p = ir_of("fn f() { return 1; } print(f());");
-        let lambda = p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let lambda = p.funcs.iter().find(is_user_fn).unwrap();
         assert!(
             lambda
                 .blocks
@@ -972,11 +977,7 @@ mod tests {
         // The branch that returns must keep its `ret`; only the other arm
         // jumps to the join block.
         let p = ir_of("fn f(c) { if c { return 1; } 2 } print(f(true));");
-        let lambda = p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let lambda = p.funcs.iter().find(is_user_fn).unwrap();
         let rets = lambda
             .blocks
             .iter()
@@ -1012,22 +1013,14 @@ mod tests {
         );
         let text = p.render();
         assert!(text.contains("getglobal 0"), "{text}");
-        let lambda = p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let lambda = p.funcs.iter().find(is_user_fn).unwrap();
         assert_eq!(lambda.n_upvals, 0, "a global must not be captured\n{text}");
     }
 
     #[test]
     fn a_recursive_top_level_function_calls_itself_through_its_global() {
         let p = ir_of("fn f(n) { if n == 0 { 0 } else { f(n - 1) } } print(f(3));");
-        let lambda = p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let lambda = p.funcs.iter().find(is_user_fn).unwrap();
         assert_eq!(lambda.n_upvals, 0, "{}", p.render());
         assert!(p.render().contains("getglobal 0"), "{}", p.render());
     }
@@ -1035,11 +1028,7 @@ mod tests {
     #[test]
     fn locals_inside_a_function_are_vregs_not_globals() {
         let p = ir_of("fn f() { let x = 1; x } print(f());");
-        let lambda = p
-            .funcs
-            .iter()
-            .find(|f| f.name.starts_with("lambda"))
-            .unwrap();
+        let lambda = p.funcs.iter().find(is_user_fn).unwrap();
         let text = p.render();
         assert!(lambda.n_vregs >= 1);
         // No global traffic inside the lambda.
