@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.profraw
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
