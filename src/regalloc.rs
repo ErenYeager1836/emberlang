@@ -192,8 +192,8 @@ pub fn allocate(f: &Function) -> Result<Allocation, AllocError> {
     let mut max_reg = f.n_params;
 
     // Pre-colour the parameters.
-    for p in 0..f.n_params {
-        reg_of[p] = p as u16;
+    for (p, slot) in reg_of.iter_mut().enumerate().take(f.n_params) {
+        *slot = p as u16;
     }
 
     for iv in &intervals {
@@ -298,9 +298,9 @@ pub fn check_allocation(f: &Function, a: &Allocation) -> Result<(), String> {
         }
     }
     // Parameters are live on entry and pinned to their index.
-    for p in 0..f.n_params {
-        if a.reg_of[p] != p as u16 {
-            return Err(format!("param v{p} is in r{}, not r{p}", a.reg_of[p]));
+    for (p, &r) in a.reg_of.iter().enumerate().take(f.n_params) {
+        if r != p as u16 {
+            return Err(format!("param v{p} is in r{r}, not r{p}"));
         }
     }
     Ok(())
