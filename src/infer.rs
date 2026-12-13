@@ -49,6 +49,9 @@ const MAX_ERRORS: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindKind {
     Let,
+    /// A `fn name(..)` declaration: immutable, so a function's reference to
+    /// itself can never go stale.
+    Func,
     Param,
     Builtin,
 }
@@ -431,6 +434,18 @@ impl Checker {
                     self.emit(d);
                     return;
                 }
+                if b.kind == BindKind::Func {
+                    let d = self
+                        .err(
+                            name.span,
+                            format!("cannot assign to the function `{}`", name.name),
+                        )
+                        .with_caret_note("`fn` declarations are immutable")
+                        .with_label(b.span, "declared here")
+                        .with_note("bind a closure with `let` if you need to reassign it");
+                    self.emit(d);
+                    return;
+                }
                 if b.scheme.is_polymorphic() {
                     // Assigning to a generalised binding would let one write it
                     // at one instantiation and read it at another.
@@ -544,7 +559,7 @@ impl Checker {
                 &name.name,
                 Scheme::mono(declared.clone().unwrap_or_else(|| v.clone())),
                 name.span,
-                BindKind::Let,
+                BindKind::Func,
             );
             Some(v)
         } else {
@@ -576,7 +591,12 @@ impl Checker {
         } else {
             Scheme::mono(inferred)
         };
-        self.define(&name.name, scheme, name.span, BindKind::Let);
+        let kind = if recursive {
+            BindKind::Func
+        } else {
+            BindKind::Let
+        };
+        self.define(&name.name, scheme, name.span, kind);
     }
 
     fn infer_block(&mut self, b: &Block) -> Type {

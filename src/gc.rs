@@ -37,8 +37,6 @@
 //! at [`MIN_THRESHOLD`]. This is the standard heuristic and keeps the
 //! collector from thrashing on a program with a large stable live set.
 
-use std::collections::HashMap;
-
 /// A handle to a heap object.
 ///
 /// `gen` makes stale handles detectable: freeing a slot bumps its generation,
@@ -109,13 +107,6 @@ pub enum Obj {
         func: u32,
         captures: Vec<Value>,
     },
-    /// A lexical environment frame. Used only by the tree-walking interpreter
-    /// in `interp`; the bytecode VM resolves variables at compile time and has
-    /// no need for one.
-    Env {
-        vars: HashMap<String, Value>,
-        parent: Option<GcRef>,
-    },
 }
 
 impl Obj {
@@ -128,9 +119,6 @@ impl Obj {
             Obj::Str(s) => s.capacity(),
             Obj::Array(v) => v.capacity() * std::mem::size_of::<Value>(),
             Obj::Closure { captures, .. } => captures.capacity() * std::mem::size_of::<Value>(),
-            Obj::Env { vars, .. } => {
-                vars.capacity() * (std::mem::size_of::<Value>() + std::mem::size_of::<String>())
-            }
         }
     }
 
@@ -139,7 +127,6 @@ impl Obj {
             Obj::Str(_) => "string",
             Obj::Array(_) => "array",
             Obj::Closure { .. } => "closure",
-            Obj::Env { .. } => "environment",
         }
     }
 }
@@ -389,16 +376,6 @@ impl Heap {
                                 }
                             }
                         }
-                        Obj::Env { vars, parent } => {
-                            for v in vars.values() {
-                                if let Value::Obj(c) = v {
-                                    work.push(*c);
-                                }
-                            }
-                            if let Some(p) = parent {
-                                work.push(*p);
-                            }
-                        }
                     }
                 }
                 // Stale or free: nothing to mark.
@@ -565,7 +542,6 @@ impl Heap {
                 Some(Obj::Closure { func, .. }) => {
                     out.push_str(&format!("<fn #{func}>"));
                 }
-                Some(Obj::Env { .. }) => out.push_str("<env>"),
                 None => out.push_str("<collected>"),
             },
         }
@@ -675,23 +651,6 @@ mod tests {
         h.collect(&[c]);
         assert_eq!(h.live_objects(), 2);
         assert_eq!(h.as_str(captured), Some("captured"));
-    }
-
-    #[test]
-    fn environments_keep_their_parents_alive() {
-        let mut h = Heap::new();
-        let v = h.alloc_str("v");
-        let parent = h.allocate(Obj::Env {
-            vars: HashMap::new(),
-            parent: None,
-        });
-        let child = h.allocate(Obj::Env {
-            vars: [("x".to_string(), v)].into_iter().collect(),
-            parent: Some(parent),
-        });
-        h.collect(&[Value::Obj(child)]);
-        assert_eq!(h.live_objects(), 3);
-        assert!(h.is_live(parent));
     }
 
     // ---- the headline property: cycles ----------------------------------

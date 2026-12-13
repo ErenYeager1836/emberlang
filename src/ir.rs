@@ -73,6 +73,9 @@ impl Const {
 pub enum CaptureSrc {
     Local(VReg),
     Upval(u16),
+    /// The closure currently executing. Used so a nested `fn` can refer to
+    /// itself without capturing its own (not yet initialised) variable slot.
+    SelfClosure,
 }
 
 /// A built-in function. These are distinct instructions rather than ordinary
@@ -185,6 +188,10 @@ pub enum Instr {
         dst: VReg,
         idx: u16,
     },
+    /// Load the currently executing closure (for local recursion).
+    GetSelf {
+        dst: VReg,
+    },
     SetUpval {
         idx: u16,
         src: VReg,
@@ -213,6 +220,7 @@ impl Instr {
             | Instr::Call { dst, .. }
             | Instr::CallBuiltin { dst, .. }
             | Instr::GetUpval { dst, .. }
+            | Instr::GetSelf { dst }
             | Instr::GetGlobal { dst, .. } => Some(*dst),
             Instr::ArrSet { .. } | Instr::SetUpval { .. } | Instr::SetGlobal { .. } => None,
         }
@@ -221,7 +229,10 @@ impl Instr {
     /// Every vreg this instruction reads.
     pub fn uses(&self) -> Vec<VReg> {
         match self {
-            Instr::Const { .. } | Instr::GetUpval { .. } | Instr::GetGlobal { .. } => Vec::new(),
+            Instr::Const { .. }
+            | Instr::GetUpval { .. }
+            | Instr::GetSelf { .. }
+            | Instr::GetGlobal { .. } => Vec::new(),
             Instr::Move { src, .. } | Instr::Unary { src, .. } => vec![*src],
             Instr::SetUpval { src, .. } | Instr::SetGlobal { src, .. } => vec![*src],
             Instr::Bin { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -234,7 +245,7 @@ impl Instr {
                 .iter()
                 .filter_map(|c| match c {
                     CaptureSrc::Local(v) => Some(*v),
-                    CaptureSrc::Upval(_) => None,
+                    CaptureSrc::Upval(_) | CaptureSrc::SelfClosure => None,
                 })
                 .collect(),
             Instr::Call { callee, args, .. } => {
@@ -254,7 +265,10 @@ impl Instr {
             }
         }
         match self {
-            Instr::Const { .. } | Instr::GetUpval { .. } | Instr::GetGlobal { .. } => {}
+            Instr::Const { .. }
+            | Instr::GetUpval { .. }
+            | Instr::GetSelf { .. }
+            | Instr::GetGlobal { .. } => {}
             Instr::Move { src, .. } | Instr::Unary { src, .. } => swap(src, from, to),
             Instr::SetUpval { src, .. } | Instr::SetGlobal { src, .. } => swap(src, from, to),
             Instr::Bin { lhs, rhs, .. } => {
@@ -304,12 +318,33 @@ impl Instr {
             | Instr::ArrGet { .. }
             | Instr::MakeClosure { .. }
             | Instr::GetUpval { .. }
+            | Instr::GetSelf { .. }
             | Instr::GetGlobal { .. } => true,
             Instr::CallBuiltin { builtin, .. } => !builtin.has_side_effects(),
             // A call can do anything.
             Instr::Call { .. } => false,
             Instr::ArrSet { .. } | Instr::SetUpval { .. } | Instr::SetGlobal { .. } => false,
         }
+    }
+
+    /// Can this instruction raise a runtime error even though it is pure?
+    ///
+    /// Dead-code elimination only removes instructions that are pure *and*
+    /// cannot trap, so an optimised program reports exactly the runtime errors
+    /// the unoptimised one does. (Constant folding is the opposite case: it
+    /// folds only when the result is well defined.)
+    pub fn can_trap(&self) -> bool {
+        match self {
+            Instr::Bin { op, .. } => matches!(op, BinOp::Div | BinOp::Mod) || op.is_comparison(),
+            Instr::ArrGet { .. } => true,
+            Instr::CallBuiltin { builtin, .. } => matches!(builtin, Builtin::ArrayNew),
+            _ => false,
+        }
+    }
+
+    /// May DCE delete this instruction when its result is unused?
+    pub fn is_removable(&self) -> bool {
+        self.is_pure() && !self.can_trap()
     }
 
     fn render(&self) -> String {
@@ -339,6 +374,7 @@ impl Instr {
                     .map(|c| match c {
                         CaptureSrc::Local(v) => format!("local v{v}"),
                         CaptureSrc::Upval(i) => format!("upval {i}"),
+                        CaptureSrc::SelfClosure => "self".to_string(),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -349,6 +385,7 @@ impl Instr {
                 format!("v{dst} = {}({})", builtin.name(), list(args))
             }
             Instr::GetUpval { dst, idx } => format!("v{dst} = getupval {idx}"),
+            Instr::GetSelf { dst } => format!("v{dst} = getself"),
             Instr::SetUpval { idx, src } => format!("setupval {idx} = v{src}"),
             Instr::GetGlobal { dst, idx } => format!("v{dst} = getglobal {idx}"),
             Instr::SetGlobal { idx, src } => format!("setglobal {idx} = v{src}"),
@@ -732,6 +769,7 @@ mod tests {
                 args: vec![1],
             },
             Instr::GetUpval { dst: 0, idx: 0 },
+            Instr::GetSelf { dst: 0 },
             Instr::SetUpval { idx: 0, src: 1 },
             Instr::GetGlobal { dst: 0, idx: 0 },
             Instr::SetGlobal { idx: 0, src: 1 },

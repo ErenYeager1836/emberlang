@@ -56,6 +56,8 @@ pub fn lower(program: &ast::Program) -> ir::Program {
 enum Place {
     Local(VReg),
     Upval(u16),
+    /// The closure currently executing (a nested `fn` naming itself).
+    SelfClosure,
     Global(u32),
     Builtin(Builtin),
 }
@@ -79,6 +81,11 @@ struct FnBuilder {
     scopes: Vec<HashMap<String, VReg>>,
     /// Captured variables in capture order; the index is the upvalue index.
     upvals: Vec<(String, CaptureSrc)>,
+    /// For a function declared with a local `fn name(..)`: its own name. A
+    /// reference to it resolves to the running closure rather than to the
+    /// enclosing variable slot, which holds nothing yet when the closure is
+    /// created (capture is by value).
+    self_name: Option<String>,
 }
 
 impl FnBuilder {
@@ -99,6 +106,7 @@ impl FnBuilder {
             cur: 0,
             scopes: vec![scope],
             upvals: Vec::new(),
+            self_name: None,
         }
     }
 
@@ -293,6 +301,9 @@ impl Lowerer {
         if let Some(i) = self.stack[top].lookup_upval(name) {
             return Place::Upval(i);
         }
+        if self.stack[top].self_name.as_deref() == Some(name) {
+            return Place::SelfClosure;
+        }
         if let Some(src) = self.resolve_upvalue(top, name) {
             let i = self.stack[top].add_upval(name, src);
             return Place::Upval(i);
@@ -325,6 +336,9 @@ impl Lowerer {
         if let Some(i) = self.stack[parent].lookup_upval(name) {
             return Some(CaptureSrc::Upval(i));
         }
+        if self.stack[parent].self_name.as_deref() == Some(name) {
+            return Some(CaptureSrc::SelfClosure);
+        }
         // Not in the parent either: make the parent capture it, then capture
         // the parent's new upvalue.
         let src = self.resolve_upvalue(parent, name)?;
@@ -336,7 +350,12 @@ impl Lowerer {
 
     fn stmt(&mut self, stmt: &Stmt, file_scope: bool) {
         match &stmt.kind {
-            StmtKind::Let { name, init, .. } => {
+            StmtKind::Let {
+                name,
+                init,
+                recursive,
+                ..
+            } => {
                 if file_scope {
                     // Already declared above; just evaluate and store.
                     let g = *self.globals.get(&name.name).expect("pre-declared");
@@ -347,7 +366,12 @@ impl Lowerer {
                     // scope while its own body is lowered, so the local is
                     // defined before the initialiser.
                     let slot = self.f().define_local(&name.name);
-                    let v = self.expr(init);
+                    let v = match &init.kind {
+                        ExprKind::Lambda { params, body, .. } if *recursive => {
+                            self.lambda(params, body, Some(name.name.clone()))
+                        }
+                        _ => self.expr(init),
+                    };
                     self.f().emit(Instr::Move { dst: slot, src: v });
                 }
             }
@@ -358,8 +382,8 @@ impl Lowerer {
                     Place::Local(slot) => self.f().emit(Instr::Move { dst: slot, src: v }),
                     Place::Upval(i) => self.f().emit(Instr::SetUpval { idx: i, src: v }),
                     Place::Global(g) => self.f().emit(Instr::SetGlobal { idx: g, src: v }),
-                    Place::Builtin(_) => {
-                        unreachable!("assignment to a builtin should have been rejected")
+                    Place::Builtin(_) | Place::SelfClosure => {
+                        unreachable!("assignment to a builtin or `fn` should have been rejected")
                     }
                 }
             }
@@ -470,6 +494,11 @@ impl Lowerer {
                     self.f().emit(Instr::GetGlobal { dst, idx: g });
                     dst
                 }
+                Place::SelfClosure => {
+                    let dst = self.f().new_vreg();
+                    self.f().emit(Instr::GetSelf { dst });
+                    dst
+                }
                 // A builtin used as a value needs a real closure.
                 Place::Builtin(b) => {
                     let func = self.builtin_wrapper(b);
@@ -554,7 +583,7 @@ impl Lowerer {
 
             ExprKind::Call { callee, args } => self.call(callee, args),
 
-            ExprKind::Lambda { params, body, .. } => self.lambda(params, body),
+            ExprKind::Lambda { params, body, .. } => self.lambda(params, body, None),
 
             ExprKind::If {
                 cond,
@@ -626,12 +655,17 @@ impl Lowerer {
         dst
     }
 
-    fn lambda(&mut self, params: &[Param], body: &Block) -> VReg {
+    fn lambda(&mut self, params: &[Param], body: &Block, self_name: Option<String>) -> VReg {
         self.lambda_counter += 1;
-        let name = format!("lambda{}", self.lambda_counter);
+        let name = match &self_name {
+            Some(n) => n.clone(),
+            None => format!("lambda{}", self.lambda_counter),
+        };
         let id = self.reserve_func();
 
-        self.stack.push(FnBuilder::new(name, params));
+        let mut fb = FnBuilder::new(name, params);
+        fb.self_name = self_name;
+        self.stack.push(fb);
         self.stack_ids.push(id);
 
         let v = self.block_value(body);
@@ -1252,5 +1286,41 @@ mod tests {
         assert_eq!(p.funcs[0].blocks.len(), 1);
         assert_eq!(p.funcs[0].blocks[0].term, Term::Ret(None));
         assert_eq!(p.n_globals, 0);
+    }
+
+    #[test]
+    fn a_local_recursive_fn_refers_to_itself_via_getself_not_a_stale_capture() {
+        // With capture-by-value, capturing `go`'s own slot would copy it
+        // *before* it is initialised. The function must instead load the
+        // running closure.
+        let p = ir_of(
+            "fn outer(n) {
+                fn go(i) { if i == 0 { 0 } else { i + go(i - 1) } }
+                go(n)
+             }
+             print(outer(5));",
+        );
+        let go = p.funcs.iter().find(|f| f.name == "go").expect("go lowered");
+        assert_eq!(
+            go.n_upvals,
+            0,
+            "self-reference must not be a capture\n{}",
+            p.render()
+        );
+        assert!(p.render().contains("getself"), "{}", p.render());
+        check_well_formed(&p);
+    }
+
+    #[test]
+    fn a_lambda_nested_in_a_local_fn_captures_the_self_closure() {
+        let p = ir_of(
+            "fn outer(n) {
+                fn go(i) { let k = fn(j) { go(j) }; if i == 0 { 0 } else { k(i - 1) } }
+                go(n)
+             }
+             print(outer(3));",
+        );
+        assert!(p.render().contains("[self]"), "{}", p.render());
+        check_well_formed(&p);
     }
 }

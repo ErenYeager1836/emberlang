@@ -817,3 +817,19 @@ fn mutual_recursion_via_forward_parameters() {
         "#,
     );
 }
+
+#[test]
+fn fn_declarations_are_immutable() {
+    // A `fn` can refer to itself without a stale copy only because the binding
+    // can never change.
+    rejects(
+        "fn f(x) { x } f = fn(y) { y };",
+        "cannot assign to the function `f`",
+    );
+    rejects(
+        "fn f(x) { x } f = fn(y) { y };",
+        "bind a closure with `let`",
+    );
+    // A `let`-bound closure is still reassignable when monomorphic.
+    accepts("let g: fn(int) -> int = fn(x) { x }; g = fn(y) { y + 1 };");
+}
