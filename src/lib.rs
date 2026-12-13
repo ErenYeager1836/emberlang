@@ -33,12 +33,18 @@ pub mod diag;
 pub mod lexer;
 pub mod span;
 
+pub mod bytecode;
+pub mod codegen;
+pub mod driver;
 pub mod gc;
 pub mod infer;
+pub mod interp;
 pub mod ir;
 pub mod lower;
 pub mod ops;
 pub mod opt;
 pub mod parser;
 pub mod regalloc;
+pub mod repl;
 pub mod types;
+pub mod vm;

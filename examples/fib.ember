@@ -1,0 +1,6 @@
+// Naive recursive Fibonacci: the classic call-heavy benchmark.
+fn fib(n) {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+print(fib(30));

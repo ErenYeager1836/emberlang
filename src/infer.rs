@@ -83,6 +83,7 @@ impl TypeInfo {
     }
 }
 
+#[derive(Clone)]
 pub struct Checker {
     store: TypeStore,
     scopes: Vec<HashMap<String, Binding>>,
@@ -90,6 +91,9 @@ pub struct Checker {
     /// Return type of each enclosing function, innermost last. Empty at file
     /// scope, which is how a stray `return` is detected.
     returns: Vec<Type>,
+    /// Whether a file-scope name may be bound twice. Off for files; the REPL
+    /// turns it on, where redefinition is the point.
+    allow_redefinition: bool,
 }
 
 /// Type-check a program.
@@ -111,6 +115,7 @@ impl Checker {
             scopes: vec![HashMap::new()],
             errors: Vec::new(),
             returns: Vec::new(),
+            allow_redefinition: false,
         };
         c.install_builtins();
         c
@@ -160,6 +165,49 @@ impl Checker {
                 },
             );
         }
+    }
+
+    /// Check `program` against the environment built up so far, keeping every
+    /// binding it introduces, and return the `name : type` of each top-level
+    /// `let`.
+    ///
+    /// This is the REPL's entry point. On error the checker is left in an
+    /// unspecified state, so a caller that wants all-or-nothing behaviour must
+    /// clone first and restore on `Err` (`Checker` is `Clone` for that reason).
+    pub fn check_incremental(
+        &mut self,
+        program: &Program,
+    ) -> Result<Vec<(String, String)>, Vec<Diagnostic>> {
+        self.errors.clear();
+        for stmt in &program.stmts {
+            self.infer_stmt(stmt);
+            if self.errors.len() >= MAX_ERRORS {
+                break;
+            }
+        }
+        if !self.errors.is_empty() {
+            return Err(std::mem::take(&mut self.errors));
+        }
+        let mut defined = Vec::new();
+        for stmt in &program.stmts {
+            if let StmtKind::Let { name, .. } = &stmt.kind {
+                if let Some(shown) = self.show_global(&name.name) {
+                    defined.push((name.name.clone(), shown));
+                }
+            }
+        }
+        Ok(defined)
+    }
+
+    /// The type scheme of a file-scope name, rendered.
+    pub fn show_global(&self, name: &str) -> Option<String> {
+        let b = self.scopes[0].get(name)?;
+        Some(TypeNamer::new().show_scheme(&self.store, &b.scheme))
+    }
+
+    /// Permit rebinding a file-scope name (for the REPL).
+    pub fn set_allow_redefinition(&mut self, on: bool) {
+        self.allow_redefinition = on;
     }
 
     /// Names of the built-in functions, in a stable order. Shared with the
@@ -547,6 +595,29 @@ impl Checker {
         // Creating them at level 0 instead (the obvious reading of "rigid")
         // makes the second property hold but silently breaks the first, so an
         // annotated identity function came out monomorphic.
+        // File-scope bindings are unique: each gets one global slot, and a
+        // second binding of the name would change what functions defined in
+        // between see. Locals may shadow freely.
+        if self.scopes.len() == 1 && !self.allow_redefinition {
+            if let Some(prev) = self.scopes[0].get(&name.name) {
+                if prev.kind != BindKind::Builtin {
+                    let prev_span = prev.span;
+                    let d = self
+                        .err(
+                            name.span,
+                            format!("`{}` is already defined at file scope", name.name),
+                        )
+                        .with_caret_note("defined again here")
+                        .with_label(prev_span, "first defined here")
+                        .with_note(
+                            "top-level names must be unique; pick another name, or shadow it \
+                             inside a block `{ let .. }`",
+                        );
+                    self.emit(d);
+                }
+            }
+        }
+
         let mut rigids = Vec::new();
         let declared = annotation.map(|te| self.elaborate(te, &mut rigids));
 

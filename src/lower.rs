@@ -47,8 +47,7 @@ use std::collections::HashMap;
 /// has passed `infer::check`, and lowering an unchecked program is a misuse of
 /// the API rather than a supported input.
 pub fn lower(program: &ast::Program) -> ir::Program {
-    let mut lo = Lowerer::new();
-    lo.lower_program(program)
+    Lowerer::new().lower_more(program)
 }
 
 /// Where a resolved name lives.
@@ -208,7 +207,10 @@ impl FnBuilder {
     }
 }
 
-struct Lowerer {
+/// Lowering state that can outlive one program, so the REPL can lower each
+/// input into the same function table (closures already in the heap refer to
+/// functions by index and must stay valid).
+pub struct Lowerer {
     /// Completed functions, indexed by [`FuncId`]. `None` while a function is
     /// still being built, so nested lambdas can reserve their id first.
     funcs: Vec<Option<ir::Function>>,
@@ -224,8 +226,14 @@ struct Lowerer {
     lambda_counter: usize,
 }
 
+impl Default for Lowerer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Lowerer {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Lowerer {
             funcs: Vec::new(),
             stack: Vec::new(),
@@ -246,19 +254,12 @@ impl Lowerer {
         (self.funcs.len() - 1) as FuncId
     }
 
-    fn lower_program(&mut self, program: &ast::Program) -> ir::Program {
+    /// Lower one more program into the accumulated function table and return
+    /// the *whole* table, with `entry` set to this program's top-level code.
+    pub fn lower_more(&mut self, program: &ast::Program) -> ir::Program {
         let entry = self.reserve_func();
         self.stack.push(FnBuilder::new("main".to_string(), &[]));
         self.stack_ids.push(entry);
-
-        // Pre-declare every top-level binding as a global *before* lowering
-        // any initialiser. Without this a top-level function could not call a
-        // sibling declared later in the file.
-        for stmt in &program.stmts {
-            if let StmtKind::Let { name, .. } = &stmt.kind {
-                self.declare_global(&name.name);
-            }
-        }
 
         for stmt in &program.stmts {
             self.stmt(stmt, /*file_scope=*/ true);
@@ -281,10 +282,14 @@ impl Lowerer {
         }
     }
 
+    /// Create a fresh global slot for `name` and make it the one that later
+    /// references resolve to.
+    ///
+    /// Every top-level `let` gets its *own* slot even when it reuses a name.
+    /// Sharing one slot per name would let a later redeclaration silently
+    /// change what an earlier-defined function sees -- possibly at a different
+    /// type, which the type checker never accounted for.
     fn declare_global(&mut self, name: &str) -> u32 {
-        if let Some(&i) = self.globals.get(name) {
-            return i;
-        }
         let i = self.global_names.len() as u32;
         self.globals.insert(name.to_string(), i);
         self.global_names.push(name.to_string());
@@ -356,30 +361,37 @@ impl Lowerer {
                 recursive,
                 ..
             } => {
+                // Scoping rule: in `let x = e;` the `x` on the right still
+                // means any *outer* `x`, so the initialiser is lowered before
+                // the new binding exists. Only a recursive `fn` is visible to
+                // its own body.
+                let lambda_init = match &init.kind {
+                    ExprKind::Lambda { params, body, .. } => Some((params, body)),
+                    _ => None,
+                };
                 if file_scope {
-                    // Already declared above; just evaluate and store.
-                    let g = *self.globals.get(&name.name).expect("pre-declared");
-                    let v = match &init.kind {
-                        ExprKind::Lambda { params, body, .. } => {
-                            self.lambda(params, body, None, Some(&name.name))
-                        }
-                        _ => self.expr(init),
+                    // A top-level `fn` calls itself through its global, which
+                    // therefore has to exist before the body is lowered.
+                    let early = if *recursive {
+                        Some(self.declare_global(&name.name))
+                    } else {
+                        None
                     };
+                    let v = match lambda_init {
+                        Some((params, body)) => self.lambda(params, body, None, Some(&name.name)),
+                        None => self.expr(init),
+                    };
+                    let g = early.unwrap_or_else(|| self.declare_global(&name.name));
                     self.f().emit(Instr::SetGlobal { idx: g, src: v });
                 } else {
-                    // A recursive `fn` nested inside a function must be in
-                    // scope while its own body is lowered, so the local is
-                    // defined before the initialiser.
-                    let slot = self.f().define_local(&name.name);
-                    let v = match &init.kind {
-                        ExprKind::Lambda { params, body, .. } if *recursive => {
+                    let v = match lambda_init {
+                        Some((params, body)) if *recursive => {
                             self.lambda(params, body, Some(name.name.clone()), Some(&name.name))
                         }
-                        ExprKind::Lambda { params, body, .. } => {
-                            self.lambda(params, body, None, Some(&name.name))
-                        }
-                        _ => self.expr(init),
+                        Some((params, body)) => self.lambda(params, body, None, Some(&name.name)),
+                        None => self.expr(init),
                     };
+                    let slot = self.f().define_local(&name.name);
                     self.f().emit(Instr::Move { dst: slot, src: v });
                 }
             }

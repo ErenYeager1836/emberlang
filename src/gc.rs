@@ -178,6 +178,9 @@ pub const GROWTH_FACTOR: usize = 2;
 
 pub struct Heap {
     slots: Vec<Slot>,
+    /// Dereferences of stale handles seen by `get`/`get_mut`. A `Cell` so
+    /// that read-only lookups can record it without needing `&mut`.
+    stale: std::cell::Cell<u64>,
     free: Vec<u32>,
     threshold: usize,
     stats: GcStats,
@@ -196,6 +199,7 @@ impl Heap {
     pub fn new() -> Self {
         Heap {
             slots: Vec::new(),
+            stale: std::cell::Cell::new(0),
             free: Vec::new(),
             threshold: MIN_THRESHOLD,
             stats: GcStats::default(),
@@ -210,7 +214,10 @@ impl Heap {
     }
 
     pub fn stats(&self) -> GcStats {
-        self.stats
+        GcStats {
+            stale_derefs: self.stale.get(),
+            ..self.stats
+        }
     }
 
     pub fn live_objects(&self) -> usize {
@@ -269,40 +276,41 @@ impl Heap {
         Value::Obj(self.allocate(Obj::Closure { func, captures }))
     }
 
-    /// Resolve a handle. `None` means the handle is stale -- the object was
-    /// collected and the slot either sits free or has been reused by a
-    /// different object.
-    pub fn get(&self, r: GcRef) -> Option<&Obj> {
+    /// Uncounted lookup: `None` for a free slot or a stale generation.
+    fn lookup(&self, r: GcRef) -> Option<&Obj> {
         match self.slots.get(r.idx as usize) {
             Some(Slot::Occupied { gen, obj, .. }) if *gen == r.gen => Some(obj),
             _ => None,
         }
     }
 
+    /// Resolve a handle. `None` means the handle is stale -- the object was
+    /// collected and the slot either sits free or has been reused by a
+    /// different object. Every such miss is counted in
+    /// [`GcStats::stale_derefs`]; a correct VM never has one, so the tests
+    /// assert the counter is zero after running whole programs.
+    pub fn get(&self, r: GcRef) -> Option<&Obj> {
+        let found = self.lookup(r);
+        if found.is_none() {
+            self.stale.set(self.stale.get() + 1);
+        }
+        found
+    }
+
     pub fn get_mut(&mut self, r: GcRef) -> Option<&mut Obj> {
         match self.slots.get_mut(r.idx as usize) {
             Some(Slot::Occupied { gen, obj, .. }) if *gen == r.gen => Some(obj),
-            _ => None,
+            _ => {
+                self.stale.set(self.stale.get() + 1);
+                None
+            }
         }
     }
 
-    /// Resolve a handle, recording a statistic if it is stale. The VM uses
-    /// this so a latent rooting bug shows up in `stats().stale_derefs`
-    /// instead of passing silently.
-    pub fn get_checked(&mut self, r: GcRef) -> Option<&Obj> {
-        let ok = matches!(
-            self.slots.get(r.idx as usize),
-            Some(Slot::Occupied { gen, .. }) if *gen == r.gen
-        );
-        if !ok {
-            self.stats.stale_derefs += 1;
-            return None;
-        }
-        self.get(r)
-    }
-
+    /// Is the handle still valid? Does not count as a stale dereference, since
+    /// asking is not using.
     pub fn is_live(&self, r: GcRef) -> bool {
-        self.get(r).is_some()
+        self.lookup(r).is_some()
     }
 
     pub fn as_str(&self, v: Value) -> Option<&str> {
@@ -385,15 +393,14 @@ impl Heap {
 
         // ---- sweep ----
         let mut freed = 0u64;
-        let mut freed_bytes = 0usize;
+        let mut survivor_bytes = 0usize;
         for idx in 0..self.slots.len() {
             let should_free = match &self.slots[idx] {
                 Slot::Occupied { mark, .. } => !*mark,
                 Slot::Free { .. } => false,
             };
             if should_free {
-                if let Slot::Occupied { gen, obj, .. } = &self.slots[idx] {
-                    freed_bytes += obj.size_of();
+                if let Slot::Occupied { gen, .. } = &self.slots[idx] {
                     // Bumping the generation is what invalidates any handle
                     // still pointing here.
                     let next_gen = gen.wrapping_add(1);
@@ -401,15 +408,19 @@ impl Heap {
                     self.free.push(idx as u32);
                     freed += 1;
                 }
-            } else if let Slot::Occupied { mark, .. } = &mut self.slots[idx] {
+            } else if let Slot::Occupied { mark, obj, .. } = &mut self.slots[idx] {
                 // Clear for the next cycle.
                 *mark = false;
+                survivor_bytes += obj.size_of();
             }
         }
 
         self.stats.freed += freed;
         self.stats.live -= freed as usize;
-        self.stats.live_bytes = self.stats.live_bytes.saturating_sub(freed_bytes);
+        // Recomputed from the survivors rather than adjusted incrementally:
+        // an array that grew via `push` since it was allocated would
+        // otherwise leave the running total drifting.
+        self.stats.live_bytes = survivor_bytes;
         self.stats.slots = self.slots.len();
         self.threshold = (self.stats.live * GROWTH_FACTOR).max(MIN_THRESHOLD);
         self.stats
@@ -756,7 +767,10 @@ mod tests {
         let r = h.alloc_str("x").as_obj().unwrap();
         h.collect(&[]);
         assert_eq!(h.stats().stale_derefs, 0);
-        assert!(h.get_checked(r).is_none());
+        assert!(!h.is_live(r));
+        // Asking whether a handle is live is not a use of it.
+        assert_eq!(h.stats().stale_derefs, 0);
+        assert!(h.get(r).is_none());
         assert_eq!(h.stats().stale_derefs, 1);
     }
 

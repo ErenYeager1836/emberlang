@@ -116,7 +116,7 @@ pub enum UnifyError {
     Occurs { var: TypeVarId, ty: Type },
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TypeStore {
     vars: Vec<VarState>,
     level: Level,
