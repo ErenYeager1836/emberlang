@@ -33,4 +33,6 @@ pub mod diag;
 pub mod lexer;
 pub mod span;
 
+pub mod infer;
 pub mod parser;
+pub mod types;
