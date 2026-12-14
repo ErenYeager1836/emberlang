@@ -1,0 +1,17 @@
+// Array-heavy: sieve of Eratosthenes with indexed reads and writes.
+fn sieve(n) {
+    let flags = array_new(n + 1, true);
+    let i = 2;
+    let count = 0;
+    while i <= n {
+        if flags[i] {
+            count = count + 1;
+            let j = i * i;
+            while j <= n { flags[j] = false; j = j + i; }
+        }
+        i = i + 1;
+    }
+    count
+}
+
+print(sieve(2000000));

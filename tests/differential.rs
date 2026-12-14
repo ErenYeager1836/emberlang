@@ -23,7 +23,10 @@ use emberlang::vm::VmConfig;
 use proptest::prelude::*;
 
 fn run(src: &str, backend: Backend, opts: CompileOptions, stress: bool) -> Outcome {
-    let cfg = VmConfig { gc_stress: stress, ..VmConfig::default() };
+    let cfg = VmConfig {
+        gc_stress: stress,
+        ..VmConfig::default()
+    };
     run_program(src, backend, opts, cfg)
 }
 
@@ -31,10 +34,16 @@ fn run(src: &str, backend: Backend, opts: CompileOptions, stress: bool) -> Outco
 /// legitimately differ between back ends.
 fn same(a: &Outcome, b: &Outcome) -> Result<(), String> {
     if a.output != b.output {
-        return Err(format!("output differs:\n--- a ---\n{}\n--- b ---\n{}", a.output, b.output));
+        return Err(format!(
+            "output differs:\n--- a ---\n{}\n--- b ---\n{}",
+            a.output, b.output
+        ));
     }
     if a.failure != b.failure {
-        return Err(format!("failure differs: {:?} vs {:?}", a.failure, b.failure));
+        return Err(format!(
+            "failure differs: {:?} vs {:?}",
+            a.failure, b.failure
+        ));
     }
     Ok(())
 }
@@ -53,13 +62,24 @@ fn agree(src: &str) -> Result<(), TestCaseError> {
         );
     }
     let others = [
-        ("vm-optimised", run(src, Backend::Vm, CompileOptions::default(), false)),
-        ("vm-gc-stress", run(src, Backend::Vm, CompileOptions::default(), true)),
-        ("treewalk", run(src, Backend::TreeWalk, CompileOptions::default(), false)),
+        (
+            "vm-optimised",
+            run(src, Backend::Vm, CompileOptions::default(), false),
+        ),
+        (
+            "vm-gc-stress",
+            run(src, Backend::Vm, CompileOptions::default(), true),
+        ),
+        (
+            "treewalk",
+            run(src, Backend::TreeWalk, CompileOptions::default(), false),
+        ),
     ];
     for (name, o) in &others {
         if let Err(why) = same(&reference, o) {
-            return Err(TestCaseError::fail(format!("[{name}] {why}\nprogram:\n{src}")));
+            return Err(TestCaseError::fail(format!(
+                "[{name}] {why}\nprogram:\n{src}"
+            )));
         }
         prop_assert_eq!(o.gc.stale_derefs, 0, "[{}] stale deref in:\n{}", name, src);
     }
@@ -164,9 +184,8 @@ fn stmts(depth: u32) -> BoxedStrategy<String> {
     let assign = int_expr(V, 2).prop_map(|e| format!("c = {e};"));
     let branch = (bool_expr(V, 1), int_expr(V, 1), int_expr(V, 1))
         .prop_map(|(cond, t, e)| format!("if {cond} {{ c = {t}; }} else {{ c = {e}; }}"));
-    let looped = (1i64..6, int_expr(VI, 2)).prop_map(|(n, e)| {
-        format!("let i = 0; while i < {n} {{ c = c + {e}; i = i + 1; }}")
-    });
+    let looped = (1i64..6, int_expr(VI, 2))
+        .prop_map(|(n, e)| format!("let i = 0; while i < {n} {{ c = c + {e}; i = i + 1; }}"));
     let early = (bool_expr(V, 1), int_expr(V, 1))
         .prop_map(|(cond, e)| format!("if {cond} {{ return {e}; }}"));
     let one = prop_oneof![4 => assign, 2 => branch, 2 => looped, 1 => early];
@@ -309,9 +328,18 @@ fn known_tricky_programs_agree() {
     for src in programs {
         let reference = run(src, Backend::Vm, CompileOptions::unoptimized(), false);
         for (name, o) in [
-            ("vm-optimised", run(src, Backend::Vm, CompileOptions::default(), false)),
-            ("vm-gc-stress", run(src, Backend::Vm, CompileOptions::default(), true)),
-            ("treewalk", run(src, Backend::TreeWalk, CompileOptions::default(), false)),
+            (
+                "vm-optimised",
+                run(src, Backend::Vm, CompileOptions::default(), false),
+            ),
+            (
+                "vm-gc-stress",
+                run(src, Backend::Vm, CompileOptions::default(), true),
+            ),
+            (
+                "treewalk",
+                run(src, Backend::TreeWalk, CompileOptions::default(), false),
+            ),
         ] {
             if let Err(why) = same(&reference, &o) {
                 panic!("[{name}] {why}\nprogram:\n{src}");

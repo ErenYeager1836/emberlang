@@ -1,0 +1,46 @@
+// A tour of emberlang. Nothing here is annotated: every type is inferred.
+
+// `compose` is polymorphic: forall a b c. fn(fn(a) -> b, fn(c) -> a) -> fn(c) -> b
+fn compose(f, g) { fn(x) { f(g(x)) } }
+
+fn map(f, xs) {
+    let out = array_new(0, f(xs[0]));
+    let i = 0;
+    while i < len(xs) { push(out, f(xs[i])); i = i + 1; }
+    out
+}
+
+fn fold(f, init, xs) {
+    let acc = init;
+    let i = 0;
+    while i < len(xs) { acc = f(acc, xs[i]); i = i + 1; }
+    acc
+}
+
+let double = fn(x) { x * 2 };
+let describe = fn(n) { "<" ++ str_int(n) ++ ">" };
+
+let xs = [1, 2, 3, 4, 5];
+print(map(double, xs));
+print(map(compose(describe, double), xs));
+print(fold(fn(a, b) { a + b }, 0, xs));
+
+// Closures capture by value and keep private mutable state.
+fn counter() {
+    let n = 0;
+    fn() { n = n + 1; n }
+}
+let c = counter();
+c();
+c();
+print(c());
+
+// Early return and a local recursive helper.
+fn collatz_steps(n) {
+    fn go(k, steps) {
+        if k == 1 { return steps; }
+        go(if k % 2 == 0 { k / 2 } else { 3 * k + 1 }, steps + 1)
+    }
+    go(n, 0)
+}
+print(collatz_steps(27));

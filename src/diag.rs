@@ -154,9 +154,7 @@ fn render_snippet(
 
     let indent = " ".repeat(gutter);
     let lead = " ".repeat(lc.col.saturating_sub(1) as usize);
-    let carets: String = std::iter::repeat(marker)
-        .take(span_chars as usize)
-        .collect();
+    let carets: String = std::iter::repeat_n(marker, span_chars as usize).collect();
     match note {
         Some(n) => out.push_str(&format!("{indent} | {lead}{carets} {n}\n")),
         None => out.push_str(&format!("{indent} | {lead}{carets}\n")),

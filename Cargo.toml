@@ -2,7 +2,6 @@
 name = "emberlang"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
 description = "A small statically-typed language: Hindley-Milner inference, an optimizing IR, and a register-based bytecode VM with a mark-sweep GC."
 authors = ["ErenYeager1836"]
 license = "MIT"
@@ -11,7 +10,7 @@ repository = "https://github.com/ErenYeager1836/emberlang"
 homepage = "https://github.com/ErenYeager1836/emberlang"
 keywords = ["compiler", "interpreter", "bytecode", "type-inference", "vm"]
 categories = ["compilers", "development-tools"]
-exclude = ["/.github", "/examples/bench"]
+exclude = ["/.github"]
 
 [dependencies]
 
@@ -30,7 +29,6 @@ harness = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 
 [profile.bench]
 lto = "thin"

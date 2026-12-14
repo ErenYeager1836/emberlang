@@ -1,0 +1,12 @@
+// Loop-heavy: integer arithmetic, a branch and a loop-carried accumulator.
+fn work(n) {
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        if i % 3 == 0 { acc = acc + i; } else { acc = acc - 1; }
+        i = i + 1;
+    }
+    acc
+}
+
+print(work(3000000));

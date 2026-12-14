@@ -1,0 +1,14 @@
+// SYNTHETIC best case for the optimiser, not a typical program: the loop body
+// is full of constant subexpressions ((60*60*24), (7-3)*2, 1000+7) that the
+// unoptimised build recomputes on every iteration.
+fn work(n) {
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        acc = acc + (i * (60 * 60 * 24) + (7 - 3) * 2) % (1000 + 7);
+        i = i + 1;
+    }
+    acc
+}
+
+print(work(2000000));

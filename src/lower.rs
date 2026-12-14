@@ -270,15 +270,17 @@ impl Lowerer {
         self.stack_ids.pop();
         self.funcs[entry as usize] = Some(built);
 
+        // Clone, do not drain: the table must survive into the next input,
+        // because closures already in the heap name functions by index.
         ir::Program {
             funcs: self
                 .funcs
-                .drain(..)
-                .map(|f| f.expect("function built"))
+                .iter()
+                .map(|f| f.clone().expect("function built"))
                 .collect(),
             entry,
             n_globals: self.global_names.len(),
-            global_names: std::mem::take(&mut self.global_names),
+            global_names: self.global_names.clone(),
         }
     }
 

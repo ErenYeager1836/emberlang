@@ -1,0 +1,29 @@
+// Closure-heavy: calls through first-class functions, captured mutable state,
+// and a closure that calls two others.
+fn make_adder(k) { fn(x) { x + k } }
+
+fn make_counter() {
+    let n = 0;
+    fn() { n = n + 1; n }
+}
+
+fn apply_n(f, n, x) {
+    let i = 0;
+    let v = x;
+    while i < n { v = f(v); i = i + 1; }
+    v
+}
+
+fn compose(f, g) { fn(x) { f(g(x)) } }
+
+fn drive(n) {
+    let c = make_counter();
+    let i = 0;
+    let last = 0;
+    while i < n { last = c(); i = i + 1; }
+    last
+}
+
+print(apply_n(make_adder(3), 300000, 0));
+print(drive(300000));
+print(apply_n(compose(make_adder(1), make_adder(2)), 200000, 0));

@@ -257,3 +257,131 @@ pub fn captured() -> (Session, SharedBuf) {
     let buf = SharedBuf::new();
     (Session::new(Box::new(buf.clone())), buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(r: Result<Reply, String>) -> Vec<String> {
+        match r.unwrap_or_else(|e| panic!("unexpected error: {e}")) {
+            Reply::Silent => Vec::new(),
+            Reply::Lines(l) => l,
+        }
+    }
+
+    #[test]
+    fn a_definition_is_usable_on_the_next_input() {
+        let (mut s, _) = captured();
+        assert_eq!(lines(s.eval("let x = 1 + 2;")), vec!["x : int = 3"]);
+        assert_eq!(lines(s.eval("x * 10")), vec!["30 : int"]);
+    }
+
+    #[test]
+    fn functions_defined_earlier_still_work_after_later_inputs() {
+        // The regression this guards: the function table used to be drained
+        // after every input, so a later input reused function id 0.
+        let (mut s, _) = captured();
+        s.eval("fn twice(f, x) { f(f(x)) }").unwrap();
+        assert_eq!(lines(s.eval("twice(fn(n) { n * 2 }, 5)")), vec!["20 : int"]);
+        s.eval("let x = 1 + 2;").unwrap();
+        assert_eq!(lines(s.eval("twice(fn(n) { n + 1 }, x)")), vec!["5 : int"]);
+        assert_eq!(
+            lines(s.eval("twice(fn(s) { s ++ \"!\" }, \"hi\")")),
+            vec!["hi!! : string"]
+        );
+    }
+
+    #[test]
+    fn closures_created_in_one_input_run_in_a_later_one() {
+        let (mut s, out) = captured();
+        s.eval("fn counter() { let n = 0; fn() { n = n + 1; n } }")
+            .unwrap();
+        s.eval("let c = counter();").unwrap();
+        s.eval("c();").unwrap();
+        s.eval("c();").unwrap();
+        assert_eq!(lines(s.eval("c()")), vec!["3 : int"]);
+        s.eval("print(c());").unwrap();
+        assert_eq!(out.contents(), "4\n");
+    }
+
+    #[test]
+    fn redefinition_gives_a_new_binding_and_old_functions_keep_the_old_one() {
+        let (mut s, _) = captured();
+        s.eval("let x = 1;").unwrap();
+        s.eval("fn get() { x }").unwrap();
+        // Rebinding at a different type is allowed in the REPL...
+        assert_eq!(
+            lines(s.eval("let x = \"now a string\";")),
+            vec!["x : string = now a string"]
+        );
+        // ...and `get`, defined before it, still sees the old integer.
+        assert_eq!(lines(s.eval("get()")), vec!["1 : int"]);
+        assert_eq!(lines(s.eval("x")), vec!["now a string : string"]);
+    }
+
+    #[test]
+    fn a_type_error_leaves_the_session_intact() {
+        let (mut s, _) = captured();
+        s.eval("let x = 1;").unwrap();
+        let err = s.eval("let y = x + true;").unwrap_err();
+        assert!(err.contains("type mismatch"), "{err}");
+        // `y` must not exist, and `x` must be unharmed.
+        assert!(s.eval("y").unwrap_err().contains("cannot find `y`"));
+        assert_eq!(lines(s.eval("x")), vec!["1 : int"]);
+    }
+
+    #[test]
+    fn a_runtime_error_does_not_poison_the_session() {
+        let (mut s, _) = captured();
+        let err = s.eval("1 / 0").unwrap_err();
+        assert!(err.contains("division by zero"), "{err}");
+        assert_eq!(lines(s.eval("6 / 3")), vec!["2 : int"]);
+    }
+
+    #[test]
+    fn unit_valued_expressions_print_nothing() {
+        let (mut s, out) = captured();
+        assert_eq!(s.eval("print(1)").unwrap(), Reply::Silent);
+        assert_eq!(out.contents(), "1\n");
+    }
+
+    #[test]
+    fn a_missing_final_semicolon_is_forgiven() {
+        let (mut s, _) = captured();
+        assert_eq!(lines(s.eval("let y = 5")), vec!["y : int = 5"]);
+    }
+
+    #[test]
+    fn type_of_does_not_evaluate_or_define_anything() {
+        let (mut s, out) = captured();
+        assert_eq!(s.type_of("fn(x) { x }").unwrap(), "forall 'a. fn('a) -> 'a");
+        assert_eq!(s.type_of("print(1)").unwrap(), "()");
+        assert!(
+            out.contents().is_empty(),
+            "type_of must not run the expression"
+        );
+        assert!(s.eval("it").unwrap_err().contains("cannot find `it`"));
+    }
+
+    #[test]
+    fn heap_objects_and_the_constant_pool_survive_many_inputs() {
+        let (mut s, _) = captured();
+        s.eval("let a = [1, 2, 3];").unwrap();
+        s.eval("let s = \"hello\" ++ \" world\";").unwrap();
+        for i in 0..30 {
+            s.eval(&format!("let t{i} = [{i}];")).unwrap();
+        }
+        assert_eq!(lines(s.eval("a")), vec!["[1, 2, 3] : [int]"]);
+        assert_eq!(lines(s.eval("s")), vec!["hello world : string"]);
+        // A new string constant after the pool has grown.
+        assert_eq!(lines(s.eval("\"fresh\"")), vec!["fresh : string"]);
+    }
+
+    #[test]
+    fn multi_line_input_is_detected_by_bracket_depth() {
+        assert!(needs_more_input("fn f(a) {"));
+        assert!(needs_more_input("let a = [1,"));
+        assert!(!needs_more_input("fn f(a) { a }"));
+        assert!(!needs_more_input("let x = 1;"));
+    }
+}

@@ -1,0 +1,23 @@
+// Allocation-heavy: short-lived arrays and strings churned against a live set
+// of 20,000 retained arrays, so every collection has real marking to do.
+fn build(n) {
+    let out = [];
+    let i = 0;
+    while i < n { push(out, [i, i]); i = i + 1; }
+    out
+}
+
+fn churn(n) {
+    let i = 0;
+    let keep = [0];
+    while i < n {
+        let t = [i, i + 1, i + 2, i + 3];
+        let s = str_int(i) ++ "x";
+        if i % 5000 == 0 { push(keep, t[2]); }
+        i = i + 1;
+    }
+    len(keep)
+}
+
+let data = build(20000);
+print(churn(300000) + len(data));
