@@ -17,7 +17,7 @@ SYNTHETIC = {"constants"}
 
 def load(group, name):
     # criterion flattens "a/b" group ids into "a_b" directories.
-    p = ROOT / group.replace("/", "_") / name / "new" / "estimates.json"
+    p = ROOT / group.replace("/", "_") / name.replace("/", "_") / "new" / "estimates.json"
     if not p.exists():
         return None
     m = json.loads(p.read_text())["mean"]
@@ -108,11 +108,16 @@ def opt_table():
 def compile_table():
     print("| program | passes off | passes on | cost of the passes |")
     print("|---|---:|---:|---:|")
+    rows = 0
     for p in PROGRAMS:
         a = load("compile_time", f"{p}/passes_off")
         b = load("compile_time", f"{p}/passes_on")
         if a and b:
+            rows += 1
             print(f"| {p} | {fmt_time(a[0])} | {fmt_time(b[0])} | {b[0] / a[0]:.2f}x |")
+    if rows == 0:
+        # An empty table in the README would look like a result. Refuse.
+        sys.exit("bench_report: compile_time table is empty - criterion output not found")
 
 
 if __name__ == "__main__":

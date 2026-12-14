@@ -265,7 +265,7 @@ Poletto-Sarkar linear scan. Instructions read at position `2n` and write at `2n+
 
 ### The VM
 
-A register machine: one loop, one `match`, no recursion on the Rust stack. An instruction is an 8-byte `enum` (pinned by a test) with 16-bit register operands. A frame is `[parameters | allocator registers | call window]`, and **a callee's frame starts at the caller's call window**, so arguments are passed with zero copying (Lua's trick). Integers that fit in 32 bits are immediates; strings and floats come from a deduplicated constant pool that is allocated once and rooted. The compiler fuses `t = a < b; branch t` into a single compare-and-branch when `t` has no other use.
+A register machine: one loop, one `match`, no recursion on the Rust stack. An instruction is an 8-byte `enum` (pinned by a test) with 16-bit register operands. A frame is `[parameters | allocator registers | call window]`, and **a callee's frame starts at the caller's call window**, so no argument is copied between frames at the call itself (Lua's trick). The caller still has to put each argument into the window, and the `fib` listing below shows `MOVE`s doing that which the register allocator does not remove. Integers that fit in 32 bits are immediates; strings and floats come from a deduplicated constant pool that is allocated once and rooted. The compiler fuses `t = a < b; branch t` into a single compare-and-branch when `t` has no other use.
 
 Calls are frames on an explicit stack: depth is bounded by `VmConfig::max_frames` (100,000 by default) and overflow is a clean runtime error, not a crash.
 
@@ -303,10 +303,37 @@ Calls are frames on an explicit stack: depth is bounded by `VmConfig::max_frames
 | **builtin** | `PRINT` `LEN` `PUSH` `ARRNEW` | | |
 | | `STRINT` `STRFLT` `TOFLT` `TOINT` | | |
 
-`emberlang dump bytecode` prints a listing. For `fib`, `@@FIB_BYTECODE_NOTE@@`:
+`emberlang dump bytecode` prints a listing. For `fib`, `the compare-and-branch is fused into one `JMPNLT`, and the allocator leaves some moves behind (at `0007` and `0012` an argument is computed into one register and then `MOVE`d into the call window)`:
 
 ```text
-@@FIB_BYTECODE@@
+== fn main #0 (params 0, upvals 0, regs 2, frame 3) [entry] ==
+0000  CLOSURE   r0 t0
+0001  SETG      g0 r0
+0002  GETG      r0 g0
+0003  LOADI     r1 27
+0004  MOVE      r2 r1
+0005  CALL      r0 r0 args=r2..+1
+0006  PRINT     r0
+0007  RETU      
+      t0: fn #1 captures []
+== fn fib #1 (params 1, upvals 0, regs 5, frame 6) ==
+0000  LOADI     r1 2
+0001  JMPNLT    r0 r1 +2   ; -> 0004
+0002  MOVE      r1 r0
+0003  JMP       +12   ; -> 0016
+0004  GETG      r2 g0
+0005  LOADI     r3 1
+0006  SUB       r3 r0 r3
+0007  MOVE      r5 r3
+0008  CALL      r2 r2 args=r5..+1
+0009  GETG      r3 g0
+0010  LOADI     r4 2
+0011  SUB       r0 r0 r4
+0012  MOVE      r5 r0
+0013  CALL      r0 r3 args=r5..+1
+0014  ADD       r0 r2 r0
+0015  MOVE      r1 r0
+0016  RET       r1
 ```
 
 ## Garbage collector
@@ -330,7 +357,7 @@ A stop-the-world mark-sweep collector (`src/gc.rs`).
 
 ## Testing and verification
 
-@@TEST_SUMMARY@@
+`cargo test` runs **363 tests**, all passing: 247 unit tests across the phases (lexer, parser, type checker, IR, optimiser, register allocator, VM, GC, REPL), 56 type-checking tests (`tests/typecheck.rs`), 45 end-to-end tests that run whole programs (`tests/e2e.rs`), 10 parser property tests (`tests/parser_props.rs`) and 5 differential property tests (`tests/differential.rs`).
 
 The **differential tests** are the strongest part: random well-typed programs (generated as source text, typed by construction) run through the unoptimised VM, the optimised VM, the VM under GC stress, and the tree-walking interpreter, which shares only the parser and type checker with the compiler. All four must agree on printed output *and* on the failure message. A campaign of about 25,000 generated programs found no disagreement.
 
@@ -338,27 +365,79 @@ To check that the harness can actually fail, five deliberate sabotages were appl
 
 ## Benchmarks
 
-**Method.** [criterion](https://crates.io/crates/criterion), release profile with thin LTO, pinned to one core with `taskset`, on @@MACHINE@@ (`@@RUSTC@@`). The machine was a shared desktop with other processes running, so absolute times carry noise; each cell is criterion's mean with a 95% confidence interval and the ratios below are shown with the range their intervals allow. Compilation is excluded from execution timings; VM setup is *included*. Before timing anything, each benchmark asserts that every back end and configuration prints the same answer. Reproduce with `cargo bench` then `python3 scripts/bench_report.py`; every number below is extracted from criterion's output by that script, not typed.
+**Method.** [criterion](https://crates.io/crates/criterion), release profile with thin LTO, pinned to one core with `taskset`, on an 11th-gen Intel Core i5-1135G7 laptop (4 cores / 8 threads, 2.40 GHz, Linux) (`rustc 1.100.1`). The machine was a shared desktop with other processes running, so absolute times carry noise; each cell is criterion's mean with a 95% confidence interval and the ratios below are shown with the range their intervals allow. Compilation is excluded from execution timings; VM setup is *included*. Before timing anything, each benchmark asserts that every back end and configuration prints the same answer. Reproduce with `cargo bench` then `python3 scripts/bench_report.py`; every number below is extracted from criterion's output by that script, not typed.
 
 The programs are in [`benches/programs/`](benches/programs): `fib` (call-heavy), `loop` (arithmetic and branches), `closures` (calls through first-class functions and captured state), `alloc` (short-lived arrays and strings against a 20,000-object live set, so collection does real marking), `sieve` (array reads and writes), `float` (Mandelbrot), and `constants`, a **synthetic** program full of constant subexpressions that exists only to show the best case for constant folding.
 
 ### Register VM vs tree-walking interpreter
 
-@@VM_VS_TREE@@
+| program | tree-walker | register VM | speedup (range) |
+|---|---:|---:|---:|
+| fib | 302.9 ms | 63.1 ms | 4.80x (4.50-5.17) |
+| loop | 1.26 s | 256.0 ms | 4.93x (4.67-5.22) |
+| closures | 537.1 ms | 129.5 ms | 4.15x (3.84-4.49) |
+| alloc | 473.7 ms | 105.6 ms | 4.49x (4.18-4.86) |
+| sieve | 2.11 s | 451.2 ms | 4.68x (4.42-4.95) |
+| float | 500.4 ms | 70.2 ms | 7.13x (6.65-7.68) |
+| constants | 1.49 s | 174.4 ms | 8.53x (7.56-9.34) |
 
-@@VM_VS_TREE_COMMENTARY@@
+Geometric mean speedup over the 6 non-synthetic programs: **4.95x**
+
+The register VM is faster than the tree-walker on every program: **4.2x to 7.1x on the six real programs** (geometric mean 4.95x), and no confidence interval comes near 1.00. `constants` is synthetic and is excluded from that mean.
+
+Two caveats. The tree-walker is a baseline I wrote over the same AST and the same `ops` module, so this ratio measures the VM against *that* interpreter, not against a tuned production one; a better tree-walker would narrow the gap. And I have not profiled where the speedup comes from, so I make no claim about how much of it is register frames, zero-copy calls, immediate operands or fused compare-and-branch.
 
 ### Do the optimisation passes help?
 
-@@OPT@@
+Speedup of each variant relative to `none` (>1 is faster; the range is
+the confidence-interval bound, so a range straddling 1.00 means *no
+measurable difference*).
 
-@@OPT_COMMENTARY@@
+| program | const_fold | copy_prop | dce | simplify_cfg | all_passes | fusion | everything |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fib | 1.09x | 1.01x ~ | 1.06x ~ | 0.99x ~ | 1.10x | 1.11x ~ | 1.10x |
+| loop | 0.85x | 0.90x ~ | 1.09x ~ | 0.99x ~ | 1.16x | 1.05x ~ | 1.15x |
+| closures | 1.07x | 1.02x ~ | 0.89x | 0.80x | 0.92x ~ | 1.03x ~ | 1.07x |
+| alloc | 1.00x ~ | 1.04x | 2.21x | 1.08x | 2.80x | 1.13x | 2.42x |
+| sieve | 0.85x | 0.79x | 1.05x ~ | 0.90x | 1.15x | 0.74x | 0.90x |
+| float | 1.06x ~ | 1.03x ~ | 1.21x | 1.06x ~ | 0.97x ~ | 1.09x ~ | 1.18x |
+| constants (synthetic) | 1.10x | 1.00x ~ | 0.98x ~ | 0.89x | 1.59x | 0.93x | 1.69x |
+
+`~` marks a result whose confidence interval includes 1.00, i.e. not distinguishable from noise.
+
+Absolute times for `none` and `everything`:
+
+| program | none | everything |
+|---|---:|---:|
+| fib | 76.0 ms | 69.4 ms |
+| loop | 312.1 ms | 270.2 ms |
+| closures | 142.1 ms | 132.3 ms |
+| alloc | 217.4 ms | 89.8 ms |
+| sieve | 437.7 ms | 487.2 ms |
+| float | 84.1 ms | 71.2 ms |
+| constants | 269.2 ms | 159.3 ms |
+
+The passes help on some programs, hurt on others, and their effects are not additive.
+
+- **Clear wins:** `alloc` (2.42x for the default pipeline, almost all of it from `dce`, which is 2.21x alone), `float` (1.18x), `loop` (1.15x) and `fib` (1.10x). `constants` (1.69x) is synthetic and exists only to show the best case for constant folding, so it is not evidence about real code.
+- **A measured loss:** on `sieve` the default pipeline is **0.90x, 487 ms against 438 ms with no passes**, and the interval excludes 1.00. The four IR passes together (`all_passes`) are 1.15x on `sieve`, while compare-and-branch fusion alone (`fusion`) is 0.74x, so the fusion peephole is what turns that program from a gain into a loss. I did not investigate why and will not guess a mechanism.
+- **Fusion is a mixed bet.** It is on by default. Across these programs it helps `alloc` (1.13x), is within noise on four, and hurts `sieve` (0.74x) and the synthetic `constants` (0.93x). Comparing `all_passes` with `everything` shows no consistent winner (`sieve` 1.15x vs 0.90x, `float` 0.97x vs 1.18x, `alloc` 2.80x vs 2.42x). Whether it should stay on by default is not settled by this data.
+- **Single passes can be slower than no passes:** `const_fold` is 0.85x on `loop` and `sieve`, `copy_prop` is 0.79x on `sieve`, `simplify_cfg` is 0.80x on `closures`. I have not isolated why.
+- **Noise.** Cells marked `~` cannot be told apart from noise. The load average was about 16 on 8 hardware threads when sampled mid-run (a VM, browsers and desktop apps were active), so treat any difference under roughly 10% with suspicion even when it is not marked `~`, and rerun before relying on it.
 
 ### What the passes cost at compile time
 
-@@COMPILE@@
+| program | passes off | passes on | cost of the passes |
+|---|---:|---:|---:|
+| fib | 36.8 us | 52.8 us | 1.43x |
+| loop | 52.8 us | 130.6 us | 2.47x |
+| closures | 168.5 us | 243.0 us | 1.44x |
+| alloc | 145.6 us | 246.9 us | 1.70x |
+| sieve | 86.3 us | 204.4 us | 2.37x |
+| float | 166.4 us | 376.5 us | 2.26x |
+| constants | 50.0 us | 94.5 us | 1.89x |
 
-@@COMPILE_COMMENTARY@@
+The passes make compilation 1.4x to 2.5x slower, but in absolute terms that is **16 to 210 microseconds** (`sieve`: 86 us to 204 us), against execution times of tens to hundreds of milliseconds. It only matters for very short-lived programs, such as a one-line REPL input. It also applies to programs where the passes made execution slower (`sieve`), where the compile cost buys nothing.
 
 ## What this is not
 
